@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CalmRide prototype</title>
+<style>
+  :root { --ink:#d9dde8; --panel:rgba(20,24,36,.82); --accent:#8fb4c9; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; background:#000; color:var(--ink);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; overflow:hidden; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  #dim { position:fixed; inset:0; background:#000; opacity:0; pointer-events:none; }
+  #off { position:fixed; inset:0; background:#000; display:flex; align-items:center;
+    justify-content:center; flex-direction:column; gap:12px; text-align:center; padding:24px; }
+  #off button { font-size:1.4rem; padding:18px 36px; }
+  #off p { margin:0; opacity:.6; max-width:30ch; }
+  #panel { position:fixed; left:0; right:0; bottom:0; background:var(--panel);
+    padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px));
+    display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:center;
+    transition:transform .25s; }
+  #panel.hidden { transform:translateY(110%); }
+  button { font:inherit; color:var(--ink); background:#2a3146; border:2px solid transparent;
+    border-radius:12px; padding:14px 20px; min-height:56px; cursor:pointer; }
+  button:focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  button.on { border-color:var(--accent); background:#34405c; }
+  button.stop { background:#5a2a2e; }
+  label { display:flex; align-items:center; gap:10px; }
+  input[type=range] { width:160px; height:32px; }
+  #status { position:fixed; top:12px; left:12px; font-size:.85rem; opacity:.55; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="dim"></div>
+<div id="status"></div>
+
+<div id="off">
+  <button id="start">Start screen</button>
+  <p>The screen stays off until you choose to turn it on.</p>
+</div>
+
+<div id="panel" class="hidden">
+  <button data-mode="horizon" class="on">Horizon</button>
+  <button data-mode="landscape">Landscape</button>
+  <button data-mode="wave">Waves</button>
+  <button data-mode="child">Child</button>
+  <button id="sync">Motion sync: off</button>
+  <label>Sensitivity <input id="sens" type="range" min="30" max="250" value="100"></label>
+  <label>Brightness <input id="bright" type="range" min="20" max="100" value="70"></label>
+  <button id="stop" class="stop">Turn screen off</button>
+</div>
+
+<script>
+(function () {
+  var cv = document.getElementById('c'), g = cv.getContext('2d');
+  var panel = document.getElementById('panel'), offEl = document.getElementById('off');
+  var dim = document.getElementById('dim'), statusEl = document.getElementById('status');
+  var mode = 'horizon', running = false, sync = false, hideTimer = null;
+  var tilt = 0, shift = 0, sway = 0, tiltT = 0, shiftT = 0, swayT = 0;   // smoothed motion-sync values
+  var W = 0, H = 0, dpr = 1;
+
+  // Slow motion only: every speed below is well under 1 cycle per second.
+  var SPEED = 0.15;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  addEventListener('resize', resize); resize();
+
+  // ---- Drawing helpers -------------------------------------------------
+  function sky(top, bottom, y) {
+    var gr = g.createLinearGradient(0, 0, 0, y);
+    gr.addColorStop(0, top); gr.addColorStop(1, bottom);
+    g.fillStyle = gr; g.fillRect(-W, -H, W * 3, y + H);
+  }
+  function ridge(y, amp, len, speed, color, t, seed) {
+    g.fillStyle = color; g.beginPath(); g.moveTo(-W, H * 2);
+    for (var x = -W; x <= W * 2; x += 12) {
+      var v = Math.sin((x + t * speed) / len + seed) * amp +
+              Math.sin((x + t * speed) / (len * 0.43) + seed * 2) * amp * 0.3;
+      g.lineTo(x, y + v);
+    }
+    g.lineTo(W * 2, H * 2); g.closePath(); g.fill();
+  }
+
+  // ---- Modes -----------------------------------------------------------
+  var modes = {
+    horizon: function (t, hy) {
+      sky('#1c2438', '#3c4a63', hy);
+      g.fillStyle = '#26303f'; g.fillRect(-W, hy, W * 3, H * 2);
+      g.strokeStyle = '#9fb3c8'; g.lineWidth = 3;           // stable horizon line
+      g.beginPath(); g.moveTo(-W, hy); g.lineTo(W * 2, hy); g.stroke();
+      ridge(hy, 6, 240, 0, '#2d394b', t, 1);                 // distant, static hills
+    },
+    landscape: function (t, hy) {
+      sky('#2a3350', '#6b6f86', hy);
+      for (var i = 0; i < 4; i++) {                          // slow clouds
+        var cx = ((t * 6 * (i + 1) + i * 330) % (W + 400)) - 200;
+        g.fillStyle = 'rgba(190,195,215,.18)';
+        g.beginPath(); g.ellipse(cx, hy * (0.25 + i * 0.12), 90, 18, 0, 0, 7); g.fill();
+      }
+      ridge(hy + 10, 18, 220, 6, '#5a5568', t, 2);
+      ridge(hy + 50, 24, 280, 12, '#4a4658', t, 4);
+      ridge(hy + 100, 28, 340, 20, '#3a3748', t, 7);
+    },
+    wave: function (t, hy) {
+      g.fillStyle = '#1b2a3a'; g.fillRect(-W, -H, W * 3, H * 3);
+      for (var i = 0; i < 6; i++) {
+        g.strokeStyle = 'rgba(143,180,201,' + (0.55 - i * 0.07) + ')'; g.lineWidth = 3;
+        g.beginPath();
+        for (var x = -20; x <= W + 20; x += 8) {
+          var y = hy - 80 + i * 36 + Math.sin(x / 140 + t * SPEED * 2 + i) * 14;
+          if (x < 0) g.moveTo(x, y); else g.lineTo(x, y);
+        }
+        g.stroke();
+      }
+    },
+    child: function (t, hy) {
+      sky('#2b3a55', '#55688a', hy);
+      g.fillStyle = '#c9b98a'; g.beginPath(); g.arc(W * 0.78, hy * 0.35, 38, 0, 7); g.fill(); // moon
+      for (var i = 0; i < 3; i++) {                          // slow drifting balloons
+        var bx = ((t * 7 + i * W / 3) % (W + 160)) - 80;
+        var by = hy * 0.55 + Math.sin(t * 0.3 + i) * 14 + i * 22;
+        g.fillStyle = ['#8a9fc0', '#b59ab0', '#98b59f'][i];
+        g.beginPath(); g.ellipse(bx, by, 34, 42, 0, 0, 7); g.fill();
+        g.strokeStyle = 'rgba(220,220,230,.4)'; g.lineWidth = 1.5;
+        g.beginPath(); g.moveTo(bx, by + 42); g.lineTo(bx, by + 80); g.stroke();
+      }
+      ridge(hy + 20, 14, 200, 4, '#3f4f6a', t, 3);
+      ridge(hy + 70, 20, 260, 9, '#334059', t, 5);
+    }
+  };
+
+  // ---- Main loop -------------------------------------------------------
+  var t0 = performance.now();
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (!running) return;
+    var t = (now - t0) / 1000;
+    tilt += (tiltT - tilt) * 0.12;       // smooth but responsive
+    shift += (shiftT - shift) * 0.12;
+    sway += (swayT - sway) * 0.12;
+    var hy = H * 0.55 + shift;
+    g.save();
+    g.translate(W / 2 + sway, hy); g.rotate(tilt); g.translate(-W / 2, -hy);
+    modes[mode](t, hy);
+    g.restore();
+  }
+  requestAnimationFrame(frame);
+
+  // ---- Controls --------------------------------------------------------
+  function showPanel() {
+    panel.classList.remove('hidden');
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(function () { panel.classList.add('hidden'); }, 6000);
+  }
+  function turnOn() {
+    running = true; offEl.style.display = 'none'; showPanel();
+    if (!sync && window.calmEnableSync) window.calmEnableSync();
+    // Fullscreen is optional; ignore failures.
+    if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(function () {});
+  }
+  function turnOff() {
+    running = false; offEl.style.display = 'flex'; panel.classList.add('hidden');
+    if (document.fullscreenElement) document.exitFullscreen();
+  }
+  document.getElementById('start').onclick = turnOn;
+  document.getElementById('stop').onclick = turnOff;
+  cv.addEventListener('pointerdown', showPanel);
+  panel.addEventListener('pointerdown', showPanel);
+
+  var btns = document.querySelectorAll('[data-mode]');
+  btns.forEach(function (b) {
+    b.onclick = function () {
+      mode = b.dataset.mode;
+      btns.forEach(function (x) { x.classList.toggle('on', x === b); });
+    };
+  });
+  var br = document.getElementById('bright');
+  function setBright() { dim.style.opacity = (1 - br.value / 100).toFixed(2); }
+  br.oninput = setBright; setBright();
+
+  // ---- Motion sync ------------------------------------------------------
+  // Assumes the tablet is upright on a seat back facing the passenger:
+  //   device x = car right, z = toward the passenger (car backward).
+  // Braking -> scene dips and slides; turning -> horizon rolls and slides.
+  // When the car cruises at steady speed, everything eases back to level.
+  var ax = 0, az = 0, gx = 0, gz = 0, gain = 1, lastEvt = 0, simX = 0, simY = 0;
+  var syncBtn = document.getElementById('sync');
+  var sens = document.getElementById('sens');
+  function clamp(v, m) { return Math.max(-m, Math.min(m, v)); }
+  function applyMotion(x, z) {
+    tiltT  = clamp(-x * 0.035 * gain, 0.35);   // up to about 20 degrees
+    shiftT = clamp(z * 12 * gain, 80);         // vertical dip, in pixels
+    swayT  = clamp(-x * 16 * gain, 140);       // sideways slide, in pixels
+  }
+  sens.oninput = function () { gain = sens.value / 100; };
+
+  function onMotion(e) {
+    var a = e.acceleration, x, z;
+    if (a && a.x != null) { x = a.x || 0; z = a.z || 0; }
+    else {                                        // fallback: remove gravity ourselves
+      var ig = e.accelerationIncludingGravity;
+      if (!ig || ig.x == null) return;
+      gx += (ig.x - gx) * 0.02; gz += (ig.z - gz) * 0.02;
+      x = ig.x - gx; z = ig.z - gz;
+    }
+    lastEvt = performance.now();
+    ax += (x - ax) * 0.3; az += (z - az) * 0.3;
+    applyMotion(ax, az);
+  }
+
+  function startSync() {
+    sync = true; addEventListener('devicemotion', onMotion);
+    syncBtn.textContent = 'Motion sync: on'; syncBtn.classList.add('on');
+  }
+  function stopSync() {
+    sync = false; removeEventListener('devicemotion', onMotion);
+    applyMotion(0, 0); syncBtn.textContent = 'Motion sync: off'; syncBtn.classList.remove('on');
+  }
+  var syncMsg = '';
+  function fail(msg) { syncMsg = msg; syncBtn.textContent = 'Motion sync: off'; showPanel(); }
+  function enableSync() {
+    syncMsg = '';
+    if (!window.isSecureContext) { fail('Motion sensors need a secure page. Open this file from an https:// link (for example GitHub Pages), not from the Files app or a local copy.'); return; }
+    if (!('DeviceMotionEvent' in window)) { fail('This browser has no motion sensor access. Try Chrome on Android or Safari on iPad.'); return; }
+    if (typeof DeviceMotionEvent.requestPermission === 'function') {
+      DeviceMotionEvent.requestPermission()
+        .then(function (r) {
+          if (r === 'granted') startSync();
+          else fail('Motion access was denied. On iPad: Settings > Safari > Motion & Orientation Access, then reload.');
+        }).catch(function () { fail('Could not ask for motion access. Reload the page and tap the button again.'); });
+    } else startSync();
+  }
+  window.calmEnableSync = enableSync;               // auto-started when the screen turns on
+  syncBtn.onclick = function () { if (sync) stopSync(); else enableSync(); };
+
+  // Demo fallback (no sensor, e.g. laptop): drag on the screen to simulate braking and turning.
+  var dragging = false, sx = 0, sy = 0;
+  cv.addEventListener('pointerdown', function (e) { dragging = true; sx = e.clientX; sy = e.clientY; });
+  cv.addEventListener('pointermove', function (e) {
+    if (!dragging || performance.now() - lastEvt < 1500) return;
+    applyMotion((e.clientX - sx) / 25, (e.clientY - sy) / 25);
+  });
+  addEventListener('pointerup', function () {
+    if (!dragging) return; dragging = false;
+    if (performance.now() - lastEvt >= 1500) applyMotion(0, 0);
+  });
+
+  // Status line: shows whether real sensor data is arriving.
+  setInterval(function () {
+    if (!running) { statusEl.textContent = ''; return; }
+    if (!sync) statusEl.textContent = syncMsg || 'Motion sync off';
+    else if (performance.now() - lastEvt < 1500)
+      statusEl.textContent = 'Motion live  x ' + ax.toFixed(1) + '  z ' + az.toFixed(1);
+    else statusEl.textContent = 'No sensor data yet. Open over HTTPS, or drag the screen to simulate motion.';
+  }, 300);
+})();
+</script>
+</body>
+</html>
